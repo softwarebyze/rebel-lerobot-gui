@@ -43,8 +43,15 @@ export function assetsDir(): string {
   return app.isPackaged ? join(process.resourcesPath, 'assets') : join(devRoot(), 'assets')
 }
 
-/** Where the Python bridge script lives. */
+/**
+ * Where the Python bridge script lives.
+ *
+ * `LEROBOT_GUI_BRIDGE` names a stand-in, for developing against an arm that is
+ * not there: tests/fixtures/bridge_with_fake_bus.py runs the real bridge on a
+ * simulated one.
+ */
 export function bridgeScript(): string {
+  if (process.env.LEROBOT_GUI_BRIDGE) return process.env.LEROBOT_GUI_BRIDGE
   return app.isPackaged
     ? join(process.resourcesPath, 'bridge', 'lerobot_gui_bridge.py')
     : join(devRoot(), 'resources', 'bridge', 'lerobot_gui_bridge.py')
