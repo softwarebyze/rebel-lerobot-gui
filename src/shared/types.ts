@@ -333,7 +333,7 @@ export interface AutoCalStart {
 }
 
 export interface ScanResult {
-  /** `{ baudrate: [motorId, ...] }` — from FeetechMotorsBus.scan_port. */
+  /** `{ baudrate: [motorId, ...] }` — the bridge's broadcast ping at every rate the model can be set to. */
   found: Record<string, number[]>
 }
 

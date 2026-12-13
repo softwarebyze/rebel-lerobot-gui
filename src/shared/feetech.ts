@@ -8,11 +8,11 @@
  * scaling factors in one place instead of spread across the panels.
  *
  * Sign-magnitude registers (`Present_Load`, `Present_Velocity`) arrive already
- * signed — `MotorsBus.read` applies `_decode_sign` before it applies `normalize`
- * (motors_bus.py:1024-1029), so there is nothing to undo on this side.
+ * signed — rustypot decodes them from the encoding its STS3215 control table
+ * declares for each register — so there is nothing to undo on this side.
  *
- * Ref: lerobot/src/lerobot/motors/feetech/tables.py:41-101 (control table),
- *      :207-216 (sign-magnitude encodings), :242-247 (model numbers).
+ * Ref: rustypot's STS3215 servo definition (`rustypot.find_model("sts3215")`),
+ *      which LeRobot 0.7's `SerialMotorsBus` reads and writes through.
  */
 
 /** `Present_Voltage` counts 0.1 V per unit. */

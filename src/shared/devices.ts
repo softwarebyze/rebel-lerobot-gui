@@ -30,26 +30,29 @@ export interface MotorSpec {
 export const STS3215_RESOLUTION = 4096
 export const STS3215_MAX_TICK = STS3215_RESOLUTION - 1
 
-/** DEFAULT_BAUDRATE in feetech/feetech.py:44. */
+/** `SerialMotorsBus.default_baudrate`. */
 export const FEETECH_DEFAULT_BAUDRATE = 1_000_000
 
 /** Highest assignable Feetech motor ID. */
 export const MAX_MOTOR_ID = 253
 
 /**
- * The newest LeRobot minor release the motor bridge works with.
+ * The LeRobot minor releases the motor bridge is written against, inclusive.
  *
- * LeRobot 0.7.0 moved the Feetech bus onto rustypot and dropped calls the bridge
- * relies on (`set_timeout`, `broadcast_ping`, `get_baudrate`, the scservo
- * `_write`). With 0.7 the CLI panels still run, but nothing that talks to the
- * motors directly does: Configure cannot connect, and keyboard control, the
- * motion test and auto-calibration go with it. Raise this once the bridge is
- * ported.
+ * LeRobot 0.7.0 moved the Feetech bus from scservo_sdk onto rustypot
+ * (`SerialMotorsBus`), and the bridge drives that. Older releases have none of
+ * it, so Configure cannot connect, and keyboard control, the motion test and
+ * auto-calibration go with it. For the presence scan, the baud-rate scan and
+ * writing one motor's ID on a populated bus the bridge reaches the rustypot bus
+ * underneath `SerialMotorsBus`, which a later release may move again - so the
+ * install is pinned to this window, and Settings warns outside it. The CLI
+ * panels run on any release. Widen the window once a newer release is checked.
  */
-export const MAX_LEROBOT: readonly [number, number] = [0, 6]
+export const MIN_LEROBOT: readonly [number, number] = [0, 7]
+export const MAX_LEROBOT: readonly [number, number] = [0, 7]
 
 /** The pip requirement that keeps an install inside the supported releases. */
-export const LEROBOT_REQUIREMENT = `<${MAX_LEROBOT[0]}.${MAX_LEROBOT[1] + 1}`
+export const LEROBOT_REQUIREMENT = `>=${MIN_LEROBOT[0]}.${MIN_LEROBOT[1]},<${MAX_LEROBOT[0]}.${MAX_LEROBOT[1] + 1}`
 
 export interface LerobotSupport {
   supported: boolean
@@ -57,18 +60,29 @@ export interface LerobotSupport {
   reason: string | null
 }
 
+const MOTOR_FUNCTIONS = 'Configure, keyboard and gamepad control, the motion test and auto-calibration'
+
 /** Whether an installed LeRobot version is one the motor bridge can drive. */
 export function lerobotSupport(version: string | null | undefined): LerobotSupport {
   const m = /^(\d+)\.(\d+)/.exec(version ?? '')
   if (!m) return { supported: true, reason: null } // a source checkout or an unknown build: do not guess
   const [major, minor] = [Number(m[1]), Number(m[2])]
+  if (major < MIN_LEROBOT[0] || (major === MIN_LEROBOT[0] && minor < MIN_LEROBOT[1])) {
+    return {
+      supported: false,
+      reason:
+        `LeRobot ${version} predates the motor bus this app drives (rustypot, since 0.7.0), ` +
+        `so its motor functions (${MOTOR_FUNCTIONS}) cannot connect. ` +
+        `Install lerobot${LEROBOT_REQUIREMENT} instead.`
+    }
+  }
   if (major > MAX_LEROBOT[0] || (major === MAX_LEROBOT[0] && minor > MAX_LEROBOT[1])) {
     return {
       supported: false,
       reason:
-        `LeRobot ${version} changed the Feetech motor bus, and this app's motor functions ` +
-        `(Configure, keyboard and gamepad control, the motion test) do not work with it yet. ` +
-        `Install lerobot${LEROBOT_REQUIREMENT} instead.`
+        `LeRobot ${version} is newer than the releases this app's motor functions ` +
+        `(${MOTOR_FUNCTIONS}) were written against. They may still work; if they do not, ` +
+        `install lerobot${LEROBOT_REQUIREMENT} instead.`
     }
   }
   return { supported: true, reason: null }

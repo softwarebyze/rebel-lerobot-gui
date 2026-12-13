@@ -61,7 +61,8 @@ export function buildInstallLerobotCommand(req: InstallRequest): CommandSpec {
     args.push('-e', `.[${extras}]`)
     return spec(python, args, req.sourcePath)
   }
-  // Pinned: a bare `lerobot[...]` installs the newest release, which the motor bridge may not support yet.
+  // Pinned to the releases the motor bridge is written against: a bare `lerobot[...]`
+  // installs whatever is newest, and the bus API has moved between minors before.
   args.push(`lerobot[${extras}]${LEROBOT_REQUIREMENT}`)
   return spec(python, args)
 }
