@@ -348,12 +348,13 @@ app.whenReady().then(async () => {
   // verifying the pty, unbuffered output, prompt detection and the reply path —
   // the mechanism the whole calibration flow depends on. Needs any python3.
   const fakePython = process.env.SMOKE_PYTHON || 'python3'
+  // The prompts as SerialMotorsBus.record_calibration prints them in LeRobot 0.7.
   const FAKE_CALIBRATE = [
     'import sys',
-    'print("Move SO101Follower to the middle of its range of motion and press ENTER....", end="", flush=True)',
+    'print("Move the joints to the middle of their range of motion and press ENTER....", end="", flush=True)',
     'input()',
     'print()',
-    'print("Move all joints except \'wrist_roll\' sequentially through their entire ranges of motion.")',
+    'print("Move [\'shoulder_pan\', \'shoulder_lift\', \'elbow_flex\', \'wrist_flex\', \'gripper\'] sequentially through their entire ranges of motion.")',
     'print("Recording positions. Press ENTER to stop...", end="", flush=True)',
     'input()',
     'print()',
@@ -405,8 +406,8 @@ app.whenReady().then(async () => {
 
       const second = await waitForPrompt(runId, 12000)
       record(
-        'detects the range-sweep prompt and names the full-turn joint',
-        !!second && /wrist_roll/.test(second.detail),
+        'detects the range-sweep prompt and lists the recorded joints',
+        !!second && /sweep/i.test(second.title) && /shoulder_pan, .*gripper/.test(second.detail),
         second ? second.title : 'no prompt seen'
       )
       if (second) await callIpc('run:respond', runId, second.choices[0].send)

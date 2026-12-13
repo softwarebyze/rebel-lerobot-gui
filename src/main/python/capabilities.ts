@@ -30,7 +30,9 @@ const KNOWN_SCRIPTS = [
  * calibration, so the app adapts to the installed release instead of assuming
  * one. Notably: `lerobot-rollout` only exists in newer releases, and the
  * calibration subdirectory changed from `so101_follower` to `so_follower` when
- * the SO arms were consolidated (PR #2763).
+ * the SO arms were consolidated (PR #2763). The `feetech` extra is checked by
+ * the module it installs since 0.7.0, rustypot; before that it was scservo_sdk,
+ * which the bridge no longer drives.
  */
 const PROBE = `
 import json, sys, importlib
@@ -52,7 +54,7 @@ for name, mod in [
     ("pyserial", "serial"),
     ("opencv", "cv2"),
     ("rerun", "rerun"),
-    ("feetech", "scservo_sdk"),
+    ("feetech", "rustypot"),
     ("torch", "torch"),
     ("draccus", "draccus"),
 ]:

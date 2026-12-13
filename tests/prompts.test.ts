@@ -32,6 +32,29 @@ describe('detectPrompt', () => {
       "Move all joints except 'wrist_roll' sequentially through their entire ranges of motion.\nRecording positions. Press ENTER to stop..."
     )
     expect(prompt?.detail).toContain('wrist_roll')
+    expect(prompt?.choices[0].label).toBe('Done sweeping')
+  })
+
+  // SerialMotorsBus.record_calibration in LeRobot 0.7 reworded both calibration
+  // prompts: the arm is no longer named, and the sweep lists the recorded joints.
+  it('recognises the 0.7 middle-of-range prompt', () => {
+    const prompt = detectPrompt(
+      'calibrate',
+      'Move the joints to the middle of their range of motion and press ENTER....'
+    )
+    expect(prompt?.title).toMatch(/middle position/i)
+    expect(prompt?.choices).toHaveLength(1)
+  })
+
+  it('lists the recorded joints from the 0.7 range sweep prompt', () => {
+    const prompt = detectPrompt(
+      'calibrate',
+      "Move ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'gripper'] sequentially through their entire ranges of motion.\nRecording positions. Press ENTER to stop..."
+    )
+    expect(prompt?.title).toMatch(/sweep/i)
+    expect(prompt?.detail).toContain('shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, gripper')
+    expect(prompt?.detail).not.toContain("'")
+    expect(prompt?.choices[0].label).toBe('Done sweeping')
   })
 
   it('names the motor to connect during the setup-motors wizard', () => {

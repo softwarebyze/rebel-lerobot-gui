@@ -19,6 +19,9 @@ Why this exists: the lerobot CLI has no command that reports live motor
 positions or writes a single motor's ID/limits, which the Configure panel needs.
 Everything else (calibrate, teleoperate, record, replay, rollout) is driven
 through the real console scripts by the Electron side.
+
+Needs LeRobot 0.7 or newer: the motor calls go through `SerialMotorsBus`, the
+rustypot-backed bus that replaced `FeetechMotorsBus` in 0.7.0.
 """
 
 from __future__ import annotations
@@ -188,9 +191,84 @@ SEEK_LEAD_MAX = 140
 SEEK_SLACK_S = 15.0
 
 STS3215_MAX_TICK = 4095
-DEFAULT_BAUDRATE = 1_000_000
 MAX_MOTOR_ID = 253
 MOTOR_MODEL = "sts3215"
+
+
+# ---------------------------------------------------------------------------
+# The bus underneath
+# ---------------------------------------------------------------------------
+#
+# LeRobot 0.7.0 moved the Feetech motors from scservo_sdk onto rustypot, a Rust
+# serial library that carries each servo model's control table, and replaced
+# `FeetechMotorsBus` with the model-agnostic `SerialMotorsBus`. The public
+# read/write/sync/torque/calibration calls kept their shape, so most of this
+# file did not notice. Three things the Configure panel does have no public
+# equivalent any more - asking which IDs answer, scanning every baud rate, and
+# re-addressing one motor on a populated bus - and for those the helpers below
+# reach the rustypot `Bus` that `SerialMotorsBus` keeps in `_connected_bus`.
+# That attribute and `rustypot.find_model` are the only things here that are not
+# part of LeRobot's documented bus API; a release that moves them breaks only
+# these three helpers.
+
+# What rustypot raises when the bus does not answer (motors_bus._TRANSPORT_ERRORS).
+_TRANSPORT_ERRORS = (RuntimeError, OSError)
+
+
+def _serial_bus_class():
+    try:
+        from lerobot.motors import SerialMotorsBus
+    except ImportError as exc:
+        raise RuntimeError(
+            "This app drives the motors through lerobot's SerialMotorsBus, which arrived in "
+            "LeRobot 0.7.0. Install lerobot>=0.7 from Settings."
+        ) from exc
+    return SerialMotorsBus
+
+
+def _sts_definition():
+    """rustypot's description of the sts3215: registers, baud rates, model number."""
+    import rustypot
+
+    found = rustypot.find_model(MOTOR_MODEL)
+    if found is None:
+        raise RuntimeError(f"rustypot has no servo definition for '{MOTOR_MODEL}'.")
+    return found[1]
+
+
+def _scan_ids(bus, ids: list[int] | None = None) -> dict[int, int]:
+    """
+    The IDs answering on an open bus right now, with their model numbers.
+
+    With no `ids`, one broadcast ping covers every address the protocol allows,
+    and rustypot follows it with a unicast read of each ID that replied - so this
+    is a real presence check rather than a broadcast echo. With `ids`, each is
+    pinged on its own, which is the right tool for one ID the bus may not have
+    been built with.
+    """
+    definition = _sts_definition()
+    raw = bus._connected_bus
+    try:
+        if ids is None and definition.supports_broadcast_ping:
+            return dict(raw.broadcast_scan(definition))
+        return dict(raw.scan(definition, ids))
+    except _TRANSPORT_ERRORS as exc:
+        raise ConnectionError(f"Scanning {bus.port} failed: {exc}") from exc
+
+
+def _change_id(bus, from_id: int, to_id: int) -> None:
+    """
+    Write `to_id` into the ID register of the motor answering at `from_id`.
+
+    rustypot turns that motor's torque off and opens its EEPROM lock first, on
+    that ID alone, so the rest of the arm keeps holding position; and the motor
+    need not be one the bus was built with, which is what lets a mis-addressed
+    servo be fixed in place.
+    """
+    try:
+        bus._connected_bus.change_id(_sts_definition(), from_id, to_id)
+    except _TRANSPORT_ERRORS as exc:
+        raise ConnectionError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -204,13 +282,12 @@ class _Cancelled(Exception):
 
 class BusSession:
     """
-    Owns one FeetechMotorsBus plus the polling thread that streams positions.
+    Owns one SerialMotorsBus plus the polling thread that streams positions.
 
     The bus object is deliberately cheap to rebuild: changing a motor ID
-    invalidates `_id_to_model_dict` / `_id_to_name_dict` and the `ids`/`models`
-    cached properties, which are computed once in MotorsBus.__init__
-    (motors_bus.py:369-371, 398-402). Every mutation therefore goes through
-    `rebuild()`.
+    invalidates the id->name/model maps, the per-id rustypot definitions and the
+    `ids` cached property, all computed once in SerialMotorsBus.__init__. Every
+    identity change therefore goes through `rebuild()`.
     """
 
     def __init__(self) -> None:
@@ -227,13 +304,24 @@ class BusSession:
 
     def _make_bus(self, port: str, motor_ids: dict[str, int]):
         from lerobot.motors import Motor, MotorNormMode
-        from lerobot.motors.feetech import FeetechMotorsBus
 
         motors = {}
         for name, _default in SO_MOTORS:
             norm = MotorNormMode.RANGE_0_100 if name == "gripper" else MotorNormMode.DEGREES
-            motors[name] = Motor(motor_ids.get(name, _default), "sts3215", norm)
-        return FeetechMotorsBus(port=port, motors=motors)
+            motors[name] = Motor(motor_ids.get(name, _default), MOTOR_MODEL, norm)
+        return _serial_bus_class()(port=port, motors=motors)
+
+    def _open_bus(self, port: str, motor_ids: dict[str, int]):
+        """
+        A connected bus on `port`, with no handshake.
+
+        handshake=False skips _assert_motors_exist/_assert_same_firmware so a
+        partially wired or mis-ID'd arm still opens and can be inspected. The port
+        opens at the bus' default baud rate and read timeout (1 Mbps, 50 ms).
+        """
+        bus = self._make_bus(port, motor_ids)
+        bus.connect(handshake=False)
+        return bus
 
     def open(self, port: str, motor_ids: dict[str, int] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -241,15 +329,11 @@ class BusSession:
             ids = {name: default for name, default in SO_MOTORS}
             if motor_ids:
                 ids.update({k: int(v) for k, v in motor_ids.items() if k in ids})
-            bus = self._make_bus(port, ids)
-            # handshake=False skips _assert_motors_exist/_assert_same_firmware so a
-            # partially wired or mis-ID'd arm still opens and can be inspected.
-            bus._connect(handshake=False)
-            bus.set_timeout()
+            bus = self._open_bus(port, ids)
             self.bus = bus
             self.port = port
             self.motor_ids = ids
-            return {"port": port, "baudrate": bus.get_baudrate(), "motorIds": ids}
+            return {"port": port, "baudrate": bus.default_baudrate, "motorIds": ids}
 
     def rebuild(self) -> None:
         """Re-create the bus object after an EEPROM identity change."""
@@ -261,10 +345,7 @@ class BusSession:
                 self.bus.disconnect(disable_torque=False)
             except Exception as exc:  # noqa: BLE001
                 log(f"rebuild: disconnect failed, continuing: {exc}")
-            bus = self._make_bus(port, ids)
-            bus._connect(handshake=False)
-            bus.set_timeout()
-            self.bus = bus
+            self.bus = self._open_bus(port, ids)
 
     def close(self) -> None:
         self._motion_stop.set()
@@ -327,9 +408,9 @@ class BusSession:
                     entry["error"] = f"{type(exc).__name__}: {exc}"
 
                 # Only worth the round trips once the motor has proved it answers.
-                # Present_Load and Present_Velocity are sign-magnitude registers,
-                # but MotorsBus.read applies _decode_sign before it applies
-                # normalize, so these arrive already signed.
+                # Present_Load and Present_Velocity are sign-magnitude registers;
+                # rustypot decodes them from the encoding its control table
+                # declares, so these arrive already signed.
                 if entry["online"]:
                     moving = self._read_optional(bus, "Moving", name)
                     entry["telemetry"] = {
@@ -349,7 +430,7 @@ class BusSession:
                 motors.append(entry)
             return {
                 "port": self.port,
-                "baudrate": bus.get_baudrate(),
+                "baudrate": bus.default_baudrate,
                 "motors": motors,
             }
 
@@ -359,7 +440,9 @@ class BusSession:
             try:
                 raw = bus.sync_read("Present_Position", normalize=False)
                 return {k: int(v) for k, v in raw.items()}
-            except Exception:  # noqa: BLE001 - protocol 1 has no sync_read; fall back
+            except Exception:  # noqa: BLE001 - one silent motor fails the whole sync read
+                # Ask each motor in turn instead, so a partly wired arm still
+                # streams the positions it has.
                 out: dict[str, int] = {}
                 for name, _ in SO_MOTORS:
                     try:
@@ -444,9 +527,9 @@ class BusSession:
 
     def record_rom(self, duration_s: float = 30.0) -> dict[str, Any]:
         """
-        Reimplementation of MotorsBus.record_ranges_of_motion (motors_bus.py:802),
-        which cannot be reused directly because it prints its own live table and
-        blocks on Enter. Streams running min/max instead.
+        Reimplementation of SerialMotorsBus.record_ranges_of_motion, which cannot
+        be reused directly because it prints its own live table and blocks on
+        Enter. Streams running min/max instead.
         """
         bus = self.require()
         mins: dict[str, int] = {}
@@ -460,8 +543,8 @@ class BusSession:
                 maxes[name] = max(maxes.get(name, value), value)
             notify("rom", mins=dict(mins), maxes=dict(maxes), positions=positions)
             time.sleep(0.02)
-        # wrist_roll is the full-turn motor: LeRobot always writes the whole span
-        # for it (so_follower.py:131-139), so mirror that here.
+        # wrist_roll is the full-turn motor: SOFollower.calibrate names it as such
+        # and LeRobot writes the whole span for it, so mirror that here.
         mins["wrist_roll"] = 0
         maxes["wrist_roll"] = STS3215_MAX_TICK
         _ = bus
@@ -498,11 +581,7 @@ class BusSession:
             f = i / steps
             frame = {n: int(round(start[n] + (target[n] - start[n]) * f)) for n in target}
             with self._lock:
-                try:
-                    bus.sync_write("Goal_Position", frame, normalize=False)
-                except Exception:  # noqa: BLE001 - protocol 1 has no sync_write
-                    for name, value in frame.items():
-                        bus.write("Goal_Position", name, value, normalize=False)
+                bus.sync_write("Goal_Position", frame, normalize=False)
             time.sleep(duration / steps)
         return True
 
@@ -960,47 +1039,73 @@ class BusSession:
         An open session is reused as-is (a second handle on the same serial port
         would just fail to open); otherwise a throwaway bus is opened on `port`
         with handshake=False and closed again, which is what lets an ID be
-        written without connecting the arm first.
+        written, or the bus scanned, without connecting the arm first.
         """
         if self.bus is not None:
             if port and port != self.port:
-                raise RuntimeError(
-                    f"The bus is open on {self.port}. Disconnect before writing to {port}."
-                )
+                raise RuntimeError(f"The bus is open on {self.port}. Disconnect before using {port}.")
             yield self.bus
             return
 
         if not port:
-            raise RuntimeError(
-                "No bus is open. Pass the serial port to write a motor ID without connecting."
-            )
-        bus = self._make_bus(port, dict(SO_MOTORS))
-        bus._connect(handshake=False)
-        bus.set_timeout()
+            raise RuntimeError("No bus is open. Pass the serial port to use it without connecting.")
+        bus = self._open_bus(port, dict(SO_MOTORS))
         try:
             yield bus
         finally:
             try:
                 bus.disconnect(disable_torque=False)
             except Exception as exc:  # noqa: BLE001
-                log(f"write_id: closing temporary bus failed: {exc}")
+                log(f"closing temporary bus on {port} failed: {exc}")
 
     def present_ids(self, port: str | None = None) -> dict[str, Any]:
-        """
-        IDs answering on the bus right now, without needing a connection.
-
-        `broadcast_ping` only reports an ID once a follow-up unicast read of its
-        model number also succeeded (feetech.py:450-461), so this is a real
-        presence check rather than a broadcast echo.
-        """
+        """IDs answering on the bus right now, without needing a connection."""
         with self._lock, self._bus_for(port) as bus:
-            found = bus.broadcast_ping(num_retry=1, raise_on_error=False) or {}
+            found = _scan_ids(bus)
             return {
                 "port": port or self.port,
-                "baudrate": bus.get_baudrate(),
+                "baudrate": bus.default_baudrate,
                 "ids": sorted(found),
                 "models": {str(i): m for i, m in sorted(found.items())},
             }
+
+    def scan(self, port: str | None = None) -> dict[int, list[int]]:
+        """
+        Which IDs answer at each baud rate the sts3215 can be set to.
+
+        What `FeetechMotorsBus.scan_port` did before 0.7: the port is stepped
+        through every rate in the model's table and broadcast-pinged at each, and
+        put back on the default rate afterwards whatever happened. A motor that
+        left the factory at another rate, or was set to one by other software,
+        shows up here and nowhere else. The whole sweep takes a while - a
+        broadcast ping listens for its full reply window at every rate, and the
+        slow rates have long windows.
+        """
+        definition = _sts_definition()
+        found: dict[int, list[int]] = {}
+        with self._lock, self._bus_for(port) as bus:
+            try:
+                for baudrate in sorted(definition.baudrates):
+                    bus.set_baudrate(baudrate)
+                    ids = _scan_ids(bus)
+                    if ids:
+                        found[baudrate] = sorted(ids)
+            finally:
+                bus.set_baudrate(bus.default_baudrate)
+        return found
+
+    def configure(self) -> dict[str, Any]:
+        """
+        LeRobot's recommended settings: Return_Delay_Time=0, the acceleration
+        caps, and on the sts3215 a cleared Phase bit 4 so positions stay in
+        [0, 4095]. Exposed as a "fix my motors" action. They are EEPROM
+        registers, so the torque - and with it the Feetech lock - comes off for
+        the duration, exactly as SOFollower.configure does it.
+        """
+        bus = self.require()
+        with self._lock, bus.torque_disabled():
+            bus.configure_motors()
+        return {"configured": True}
 
     def write_id(
         self,
@@ -1015,9 +1120,9 @@ class BusSession:
 
         `bus.setup_motor()` - the wizard behind `lerobot-setup-motors` - scans for
         a lone motor and refuses to work on a populated bus. Here the write is
-        aimed at a single ID with `_write`, and torque + the Lock register that
-        gate EEPROM writes are cleared on that ID alone via `_disable_torque`
-        (feetech.py:296-300), so the rest of the arm can stay wired up.
+        aimed at a single ID through rustypot's `change_id`, which clears torque
+        and the EEPROM lock on that ID alone, so the rest of the arm can stay
+        wired up (see `_change_id`).
 
         `force` waives the two refusals that are about intent: rewriting the ID a
         motor already has, and moving a motor onto an ID that something else on the
@@ -1027,8 +1132,7 @@ class BusSession:
 
         It deliberately does not waive the source check. Every write here is a
         unicast that waits for a status packet, so writing to an ID nothing answers
-        to cannot succeed - forcing it only trades a clear refusal for the SDK's
-        "[TxRxResult] There is no status packet!".
+        to cannot succeed - forcing it only trades a clear refusal for a timeout.
         """
         to_id = int(to_id)
         if not 0 <= to_id <= MAX_MOTOR_ID:
@@ -1043,16 +1147,14 @@ class BusSession:
             from_id = self.motor_ids.get(motor, known[motor])
         from_id = int(from_id)
 
-        from lerobot.motors.motors_bus import get_address
-
         warnings: list[str] = []
         with self._lock:
             with self._bus_for(port) as bus:
-                before = sorted(bus.broadcast_ping(num_retry=1, raise_on_error=False) or {})
+                before = sorted(_scan_ids(bus))
 
                 # A unicast ping is the last word on presence: the broadcast scan
                 # above can be a frame behind on a bus that was just re-plugged.
-                if from_id not in before or bus.ping(from_id, num_retry=2) is None:
+                if from_id not in before or from_id not in _scan_ids(bus, [from_id]):
                     seen = f"IDs answering: {before}" if before else "nothing answered at all"
                     raise ValueError(
                         f"No motor answered at ID {from_id} ({seen}). "
@@ -1075,12 +1177,8 @@ class BusSession:
                         raise ValueError(f"{msg}. Move that one first, or force the write.")
                     warnings.append(f"{msg} - two motors now share it until one is moved.")
 
-                addr, length = get_address(bus.model_ctrl_table, MOTOR_MODEL, "ID")
                 try:
-                    # Torque and Lock gate the EEPROM; both are cleared on this ID
-                    # alone so the rest of the arm keeps holding position.
-                    bus._disable_torque(from_id, MOTOR_MODEL, num_retry=2)
-                    bus._write(addr, length, from_id, to_id, num_retry=2)
+                    _change_id(bus, from_id, to_id)
                 except ConnectionError as exc:
                     raise ConnectionError(
                         f"Motor {from_id} stopped replying part-way through the write ({exc}). "
@@ -1088,7 +1186,11 @@ class BusSession:
                         "the ID may or may not have been taken."
                     ) from exc
 
-                after = sorted(bus.broadcast_ping(num_retry=1, raise_on_error=False) or {})
+                try:
+                    after = sorted(_scan_ids(bus))
+                except ConnectionError as exc:
+                    after = []
+                    warnings.append(f"The bus could not be re-scanned after the write: {exc}")
 
             # Follow the profile: whichever motor held the old ID now holds the new
             # one, and the cached bus object has to be rebuilt around that.
@@ -1114,6 +1216,14 @@ class BusSession:
             "warnings": warnings,
             "motorIds": dict(self.motor_ids),
         }
+
+    def setup_motor(self, motor: str) -> dict[str, Any]:
+        bus = self.require()
+        if motor not in self.motor_ids:
+            raise ValueError(f"Unknown motor '{motor}'.")
+        with self._lock:
+            bus.setup_motor(motor)
+        return {"motor": motor, "id": self.motor_ids[motor], "baudrate": bus.default_baudrate}
 
     def set_limits(self, motor: str, range_min: int, range_max: int) -> dict[str, Any]:
         bus = self.require()
@@ -1156,9 +1266,7 @@ class BusSession:
         What the app's own control loops need: keyboard/gamepad teleoperation
         solves a whole pose 50 times a second, and a replay reads one per
         recorded frame. Six separate writes would cost six round trips and land
-        the joints at visibly different moments. Falls back to writing them one
-        at a time the way `_glide` does, for protocol 1 firmware with no
-        sync_write.
+        the joints at visibly different moments.
         """
         bus = self.require()
         frame = {
@@ -1169,11 +1277,7 @@ class BusSession:
         if not frame:
             return {"written": []}
         with self._lock:
-            try:
-                bus.sync_write("Goal_Position", frame, normalize=False)
-            except Exception:  # noqa: BLE001 - protocol 1 has no sync_write
-                for name, value in frame.items():
-                    bus.write("Goal_Position", name, value, normalize=False)
+            bus.sync_write("Goal_Position", frame, normalize=False)
         return {"written": sorted(frame)}
 
     def apply_calibration(self, calibration: dict[str, dict[str, int]]) -> dict[str, Any]:
@@ -1239,7 +1343,7 @@ def m_env_info(**_: Any) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         info["lerobotError"] = f"{type(exc).__name__}: {exc}"
 
-    for mod in ("serial", "cv2", "rerun", "scservo_sdk", "torch", "numpy"):
+    for mod in ("serial", "cv2", "rerun", "rustypot", "torch", "numpy"):
         try:
             __import__(mod)
             info["modules"][mod] = True
@@ -1393,12 +1497,9 @@ def m_cameras_snapshot(
 
 
 def m_bus_scan(port: str, **_: Any) -> dict[str, Any]:
-    """FeetechMotorsBus.scan_port -> {baudrate: [ids]} (motors_bus.py:564)."""
-    from lerobot.motors.feetech import FeetechMotorsBus
-
-    # scan_port uses tqdm, which writes to stderr — safe for our stdout protocol.
-    found = FeetechMotorsBus.scan_port(port)
-    return {"found": {str(baud): sorted(int(i) for i in ids) for baud, ids in found.items()}}
+    """`{baudrate: [ids]}` for every rate something answers at."""
+    found = SESSION.scan(port)
+    return {"found": {str(baud): ids for baud, ids in found.items()}}
 
 
 def m_bus_open(port: str, motorIds: dict[str, int] | None = None, **_: Any) -> dict[str, Any]:
@@ -1439,14 +1540,7 @@ def m_bus_stop_rom(**_: Any) -> dict[str, Any]:
 
 
 def m_bus_configure(**_: Any) -> dict[str, Any]:
-    """
-    Feetech configure_motors(): Return_Delay_Time=0, acceleration caps, and for
-    sts3215 clears Phase bit 4 so positions stay in [0, 4095]
-    (feetech.py:209). Exposed as a "fix my motors" action.
-    """
-    bus = SESSION.require()
-    bus.configure_motors()
-    return {"configured": True}
+    return SESSION.configure()
 
 
 def m_bus_present_ids(port: str | None = None, **_: Any) -> dict[str, Any]:
@@ -1510,11 +1604,11 @@ def m_setup_motor(motor: str, **_: Any) -> dict[str, Any]:
     """
     Single-motor variant of the `lerobot-setup-motors` wizard: writes the target
     ID + baudrate to whichever lone motor is connected. Lets the GUI drive the
-    gripper -> shoulder_pan sequence itself instead of parsing prompts.
+    gripper -> shoulder_pan sequence itself instead of parsing prompts. The
+    search walks the port through the model's baud rates, so it holds the lock
+    against the position stream for its duration.
     """
-    bus = SESSION.require()
-    bus.setup_motor(motor)
-    return {"motor": motor, "id": SESSION.motor_ids.get(motor), "baudrate": DEFAULT_BAUDRATE}
+    return SESSION.setup_motor(motor)
 
 
 # ---------------------------------------------------------------------------

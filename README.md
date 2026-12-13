@@ -80,11 +80,12 @@ environment with LeRobot is configured. From there:
    point at an existing venv/conda env and *Use this environment*.
 3. **Install LeRobot**. The default extras are `core_scripts,feetech`:
    `core_scripts` provides record/replay/teleoperate, `feetech` is the motor SDK
-   the SO arms need. The install is pinned to `lerobot<0.7`. LeRobot 0.7.0 moved
-   the Feetech motor bus onto a different library, and the app's own motor
-   functions (Configure, keyboard and gamepad control, the motion test) have not
-   been ported to it yet. Settings warns if you adopt an environment that already
-   has a newer LeRobot.
+   the SO arms need (rustypot, since LeRobot 0.7.0). The install is pinned to
+   `lerobot>=0.7,<0.8`: the app's own motor functions (Configure, keyboard and
+   gamepad control, the motion test, auto-calibration) drive 0.7's
+   `SerialMotorsBus`, which older releases do not have and a later one may
+   change again. Settings warns if you adopt an environment whose LeRobot is
+   outside that window; the `lerobot-*` command panels work regardless.
 4. Check **Environment status** — it lists which `lerobot-*` commands and Python
    modules the environment actually has.
 
@@ -331,7 +332,11 @@ Two channels, deliberately separate:
   control, serial-port and camera enumeration, and reading one episode's actions
   out of a dataset. It runs inside the configured venv and speaks
   newline-delimited JSON-RPC over stdio — stdout is protocol only, all logging
-  goes to stderr.
+  goes to stderr. The motor calls go through LeRobot's own `SerialMotorsBus`
+  (0.7+), so the readings and writes are the ones `lerobot-teleoperate` would
+  make. Three things that class no longer exposes — which IDs answer, a scan
+  across baud rates, and re-addressing one motor on a populated bus — reach the
+  rustypot bus underneath it, and are kept together at the top of the file.
 
 Three things the app drives itself, because no LeRobot command can:
 keyboard and gamepad teleoperation, teleoperating the virtual arm, and replaying
@@ -411,6 +416,30 @@ SMOKE_VENV=/path/to/venv npm run smoke
 
 Any venv with `pyserial` is enough to test port enumeration; LeRobot itself is
 only needed for the motor calls.
+
+The motor calls themselves can be tested without an arm. With a Python that has
+`lerobot>=0.7` and the `feetech` extra,
+
+```bash
+BRIDGE_PYTHON=/path/to/venv/bin/python npm run test
+```
+
+also runs [tests/bridge.test.ts](tests/bridge.test.ts), which starts the bridge
+on a simulated arm and drives it over its own protocol: presence and baud-rate
+scans, the table read, every refusal of the motor-ID write and a real one, limit
+writes through the EEPROM lock, the motion test and auto-calibration. The
+simulation ([tests/fixtures/bridge_with_fake_bus.py](tests/fixtures/bridge_with_fake_bus.py))
+replaces only the serial port underneath rustypot, so LeRobot's own
+`SerialMotorsBus` runs unmodified on top of it — a release that renames a
+register or moves an attribute the bridge uses fails here, not on a bench. The
+same script can stand in for the bridge in the running app, to try the Configure
+panel's motor functions with no hardware:
+
+```bash
+LEROBOT_GUI_BRIDGE=tests/fixtures/bridge_with_fake_bus.py npm run dev
+```
+
+Any port name will do for the simulated arm; it answers on all of them.
 
 The most valuable tests are in [tests/commands.test.ts](tests/commands.test.ts):
 they pin the draccus flag nesting against the commands published in the LeRobot
@@ -536,6 +565,7 @@ assets/simulation/   URDFs and STL parts, plus the generated/ glTF scenes
 tools/blender/       the script that builds those scenes, run inside Blender
 scripts/             the smoke test and the Blender build wrapper
 tests/               vitest suites (node environment — no DOM)
+tests/fixtures/      the simulated arm the bridge suite runs the sidecar on
 build/               electron-builder resources; drop icons here
 calibration/         default calibration folder
 samples/             default dataset folder
