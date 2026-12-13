@@ -14,10 +14,11 @@ interface PromptRule {
 }
 
 const CONTINUE = { label: 'Continue', send: '\r', primary: true }
+const SWEPT = { label: 'Done sweeping', send: '\r', primary: true }
 
 const RULES: PromptRule[] = [
   {
-    // so_follower.py:111-118 — offers to reuse the existing calibration file.
+    // Robot._keep_calibration_file — offers to reuse the existing calibration file.
     kinds: ['calibrate'],
     match: /type\s+'c'\s+and\s+press\s+ENTER\s+to\s+run\s+calibration/i,
     build: () => ({
@@ -30,8 +31,10 @@ const RULES: PromptRule[] = [
     })
   },
   {
+    // "Move SO101Follower to the middle of its range" before 0.7, "Move the
+    // joints to the middle of their range" from 0.7 (SerialMotorsBus.record_calibration).
     kinds: ['calibrate'],
-    match: /Move\s+(.+?)\s+to\s+the\s+middle\s+of\s+its\s+range\s+of\s+motion/i,
+    match: /Move\s+(.+?)\s+to\s+the\s+middle\s+of\s+(?:its|their)\s+range\s+of\s+motion/i,
     build: () => ({
       title: 'Move the arm to its middle position',
       detail:
@@ -40,6 +43,7 @@ const RULES: PromptRule[] = [
     })
   },
   {
+    // Before 0.7 the sweep prompt names the joint it leaves out.
     kinds: ['calibrate'],
     match: /Move\s+all\s+joints\s+except\s+'([^']+)'\s+sequentially\s+through\s+their\s+entire\s+ranges/i,
     build: (m) => ({
@@ -47,11 +51,29 @@ const RULES: PromptRule[] = [
       detail:
         `Move each joint slowly to both extremes — all of them except '${m[1]}', which is a full-turn ` +
         'joint and is recorded as the whole encoder span. Continue when done.',
-      choices: [{ label: 'Done sweeping', send: '\r', primary: true }]
+      choices: [SWEPT]
     })
   },
   {
-    // so_follower.py:171-175 — the gripper -> shoulder_pan wizard.
+    // From 0.7 it lists the joints it records, as a Python list.
+    kinds: ['calibrate'],
+    match: /Move\s+\[([^\]]*)\]\s+sequentially\s+through\s+their\s+entire\s+ranges/i,
+    build: (m) => {
+      const joints = m[1]
+        .split(',')
+        .map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
+        .filter(Boolean)
+      return {
+        title: 'Sweep every joint through its full range',
+        detail:
+          `Move each of these joints slowly to both extremes: ${joints.join(', ')}. Any joint not ` +
+          'listed is a full-turn joint and is recorded as the whole encoder span. Continue when done.',
+        choices: [SWEPT]
+      }
+    }
+  },
+  {
+    // SerialMotorsBus.setup_motors — the gripper -> shoulder_pan wizard.
     kinds: ['setup-motors'],
     match: /Connect\s+the\s+controller\s+board\s+to\s+the\s+'([^']+)'\s+motor\s+only\s+and\s+press\s+enter/i,
     build: (m) => ({
